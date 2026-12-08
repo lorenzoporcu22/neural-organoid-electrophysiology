@@ -1,0 +1,16 @@
+# Python environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Raw experimental data
+data/raw/
+*.nwb
+
+# macOS
+.DS_Store
+.vscode/
