@@ -6,7 +6,8 @@ The ``ES`` ElectricalSeries is declared in volts with conversion = 1.0, but the
 values are millivolts: every sample is an exact multiple of 0.000195 (the
 0.195 uV step of the Intan RHS ADC) and the largest values sit at +/-6.389, the
 ADC full scale in mV. Background noise in the 300-3000 Hz band is about 2 uV
-once the values are read as mV. All functions here return microvolts.
+once the values are read as mV. All functions here return microvolts;
+``read_so1_recording`` applies the same correction to a SpikeInterface recording.
 ``ES_STIM`` (BO2/BO14) holds the stimulation current in mA, not a voltage.
 
 Stimulation
@@ -182,95 +183,51 @@ def merge_intervals(intervals: list[tuple[float, float]], gap: float = 0.0) -> l
     return out
 
 
-# ------------------------------------------------------------ event detection
+# ------------------------------------------------------ SpikeInterface helpers
 
-def detect_events(hf: np.ndarray, fs: float, thresholds_uv: np.ndarray,
-                  dead_ms: float = 1.0) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Threshold crossings of |hf| on each channel, both polarities.
+def read_so1_recording(path: str | Path):
+    """Open ES with SpikeInterface, correct its gain and return a float recording in uV.
 
-    For every supra-threshold run the sample with the largest |hf| is kept;
-    events closer than ``dead_ms`` on the same channel are merged (the larger
-    one is kept), so the trough and the rebound of one spike count once.
-    Returns, per channel, (sample indices, signed amplitudes in uV).
+    ``read_nwb_recording`` takes the NWB declaration at face value (volts,
+    conversion 1.0) and sets a gain of 1e6 to uV. The values are mV, so the gain
+    is set to 1000 before scaling.
+    """
+    import spikeinterface.extractors as se
+    import spikeinterface.preprocessing as spre
+
+    rec = se.read_nwb_recording(path, electrical_series_path="acquisition/ES")
+    rec.set_channel_gains(MV_TO_UV)
+    rec.set_channel_offsets(0.0)
+    return spre.scale_to_uV(rec)
+
+
+def merge_close_peaks(peaks: np.ndarray, fs: float, dead_ms: float = 1.0) -> np.ndarray:
+    """Keep one peak per spike when detecting both polarities.
+
+    SpikeInterface's ``by_channel`` detector looks for positive and negative
+    peaks separately, so the trough and the rebound of one spike can both be
+    detected. On each channel, peaks closer than ``dead_ms`` are merged and the
+    one with the largest absolute amplitude is kept.
     """
     dead = int(dead_ms * 1e-3 * fs)
-    out = []
-    for ch in range(hf.shape[1]):
-        y = hf[:, ch]
-        above = np.abs(y) > thresholds_uv[ch]
-        if not above.any():
-            out.append((np.array([], dtype=int), np.array([])))
-            continue
-        edges = np.diff(above.astype(np.int8), prepend=0, append=0)
-        starts, stops = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
-        peaks = np.array([s + np.argmax(np.abs(y[s:e])) for s, e in zip(starts, stops)])
-        keep = []
-        for p in peaks:
-            if keep and p - keep[-1] < dead:
-                if abs(y[p]) > abs(y[keep[-1]]):
-                    keep[-1] = p
+    kept = []
+    for ch in np.unique(peaks["channel_index"]):
+        p = np.sort(peaks[peaks["channel_index"] == ch], order="sample_index")
+        out = []
+        for pk in p:
+            if out and pk["sample_index"] - out[-1]["sample_index"] < dead:
+                if abs(pk["amplitude"]) > abs(out[-1]["amplitude"]):
+                    out[-1] = pk
             else:
-                keep.append(p)
-        keep = np.asarray(keep, dtype=int)
-        out.append((keep, y[keep]))
-    return out
+                out.append(pk)
+        kept.extend(out)
+    kept = np.array(kept, dtype=peaks.dtype)
+    return np.sort(kept, order="sample_index") if kept.size else kept
 
 
 def in_intervals(t: np.ndarray, intervals: list[tuple[float, float]]) -> np.ndarray:
+    """Boolean mask of the times that fall inside any [start, end) interval."""
     bad = np.zeros(t.shape, dtype=bool)
     for a, b in intervals:
         bad |= (t >= a) & (t < b)
     return bad
-
-
-def window_metrics(times_s: np.ndarray, amps_uv: np.ndarray, duration_s: float,
-                   burst_isi_s: float = 0.1, burst_min_events: int = 5) -> dict:
-    """Rate, ISI variability, ISI-based burst fraction and median |amplitude|."""
-    times_s = np.sort(times_s)
-    n = times_s.size
-    isi = np.diff(times_s)
-    in_burst = 0
-    if n >= burst_min_events:
-        runs = np.split(np.arange(n), np.flatnonzero(isi > burst_isi_s) + 1)
-        in_burst = sum(len(r) for r in runs if len(r) >= burst_min_events)
-    return {"n_events": n,
-            "rate_hz": n / duration_s if duration_s > 0 else np.nan,
-            "cv_isi": float(np.std(isi, ddof=1) / np.mean(isi)) if isi.size > 1 else np.nan,
-            "burst_fraction": in_burst / n if n else np.nan,
-            "median_abs_amp_uv": float(np.median(np.abs(amps_uv))) if n else np.nan}
-
-
-def detect_in_span(path: str | Path, start_s: float, stop_s: float,
-                   thresholds_uv: np.ndarray, chunk_s: float = 60.0, pad_s: float = 1.0,
-                   dead_ms: float = 1.0) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Band-pass (300-3000 Hz) and detect events over a long span, chunk by chunk.
-
-    Each chunk is filtered with ``pad_s`` of signal on both sides to avoid edge
-    effects. Returns, per channel, (event times in s from file start, signed
-    amplitudes in uV).
-    """
-    times = None
-    t = start_s
-    while t < stop_s:
-        u = min(stop_s, t + chunk_s)
-        x, fs = read_uv(path, t - pad_s, u + pad_s)
-        lead = int(round(min(pad_s, t) * fs))
-        hf = bandpass(x, fs)
-        core = hf[lead:lead + int(round((u - t) * fs))]
-        evs = detect_events(core, fs, thresholds_uv, dead_ms=dead_ms)
-        if times is None:
-            times = [[] for _ in evs]
-            amps = [[] for _ in evs]
-        for ch, (idx, amp) in enumerate(evs):
-            times[ch].append(t + idx / fs)
-            amps[ch].append(amp)
-        t = u
-    return [(np.concatenate(ti), np.concatenate(ai)) for ti, ai in zip(times, amps)]
-
-
-def noise_from_span(path: str | Path, start_s: float, stop_s: float) -> np.ndarray:
-    """Robust SD (uV) of the 300-3000 Hz signal in a span, per channel."""
-    x, fs = read_uv(path, start_s - 1.0, stop_s + 1.0)
-    lead = int(round(min(1.0, start_s) * fs))
-    hf = bandpass(x, fs)[lead:lead + int(round((stop_s - start_s) * fs))]
-    return mad_sd(hf)
