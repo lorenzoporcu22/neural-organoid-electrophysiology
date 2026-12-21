@@ -15,3 +15,4 @@ data/raw/
 # macOS
 .DS_Store
 .vscode/
+docs/*.pdf
