@@ -1,0 +1,26 @@
+# Tested with Python 3.11.18
+#
+# Install in a virtual environment:
+#   python3.11 -m venv .venv
+#   source .venv/bin/activate
+#   pip install -r requirements.txt
+
+# Electrophysiology and NWB
+spikeinterface==0.106.1
+pynwb==4.2.0
+h5py==3.16.0
+
+# Scientific stack
+numpy==2.4.6
+scipy==1.17.1
+pandas==3.1.2
+matplotlib==3.11.2
+
+# Aperiodic spectral fits (notebook 07); 2.0 is only available as a release candidate
+specparam==2.0.0rc7
+
+# DANDI Archive client (dataset overview and data download)
+dandi==0.85.0
+
+# Jupyter kernel for running the notebooks
+ipykernel==7.4.0
